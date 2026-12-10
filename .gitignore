@@ -1,0 +1,20 @@
+# بايثون
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# البيانات بتتنزل بـ fetch_all.py (≈ 160MB) — مش بتترفع
+data/*.pkl
+research/cache/
+
+# ملفات شخصية: صفقاتك وسجل الترشيحات بتاعك
+data/trades.json
+data/journal.json
+
+# متفرقات
+*.log
+.DS_Store
+Thumbs.db
+txt.txt.txt
+.streamlit/secrets.toml

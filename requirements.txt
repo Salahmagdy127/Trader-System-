@@ -7,4 +7,4 @@ streamlit>=1.40
 pillow<13
 requests
 yfinance
-tvdatafeed @ git+https://github.com/rongardF/tvdatafeed.git
+websocket-client

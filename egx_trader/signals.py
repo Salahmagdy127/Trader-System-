@@ -103,8 +103,14 @@ def swing_snapshot(panel: pd.DataFrame, bundle) -> tuple[pd.DataFrame, pd.DataFr
 
 
 def data_names() -> dict:
-    from . import data
-    return data.english_names()
+    """الاسم العربي القصير (زي ثاندر) لو موجود، وإلا الإنجليزي."""
+    from . import data, news
+    names = data.english_names()
+    try:
+        names.update(news.arabic_names())
+    except Exception:
+        pass
+    return names
 
 
 # ─────────────── لحظي (تجريبي) ───────────────

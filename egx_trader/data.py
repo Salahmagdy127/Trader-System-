@@ -29,13 +29,13 @@ _local = threading.local()
 def _client():
     # TvDatafeed بيحتفظ بالـ websocket جوه الأوبجكت، فكل thread لازم يبقى ليه نسخته
     if getattr(_local, "tv", None) is None:
-        from tvDatafeed import TvDatafeed
+        from .tv import TvDatafeed
         _local.tv = TvDatafeed()
     return _local.tv
 
 
 def _interval(interval: str):
-    from tvDatafeed import Interval
+    from .tv import Interval
     return {"15m": Interval.in_15_minute, "30m": Interval.in_30_minute,
             "1h": Interval.in_1_hour, "1d": Interval.in_daily}[interval]
 
@@ -109,17 +109,18 @@ def load_all(symbols, interval: str = "15m") -> dict[str, pd.DataFrame]:
 
 # ───────────── قائمة الأسهم (من TradingView Scanner) ─────────────
 def refresh_universe(min_value_mn: float = config.MIN_VALUE_MN) -> list[str]:
-    """كل أسهم البورصة المصرية اللي متوسط قيمة تداولها ≥ min_value_mn مليون جنيه."""
-    body = {"columns": ["name", "description", "close", "average_volume_30d_calc", "sector", "industry"],
+    """أسهم البورصة المصرية المتاحة على ثاندر (بالجنيه بس — ثاندر مش بيدعم الأسهم المقيّدة بالدولار)
+    اللي متوسط قيمة تداولها ≥ min_value_mn مليون جنيه."""
+    body = {"columns": ["name", "description", "close", "average_volume_30d_calc", "sector", "industry", "currency"],
             "range": [0, 500], "filter": [{"left": "type", "operation": "equal", "right": "stock"}],
             "sort": {"sortBy": "Value.Traded", "sortOrder": "desc"}}
     r = requests.post("https://scanner.tradingview.com/egypt/scan", json=body, timeout=20)
     r.raise_for_status()
     rows = []
     for item in r.json()["data"]:
-        name, desc, close, avgvol, sector, industry = item["d"]
+        name, desc, close, avgvol, sector, industry, currency = item["d"]
         value_mn = (close or 0) * (avgvol or 0) / 1e6
-        if value_mn >= min_value_mn and is_regular(name):
+        if value_mn >= min_value_mn and is_regular(name) and currency == "EGP":
             rows.append({"symbol": name, "desc": desc, "value_mn": round(value_mn, 1),
                          "sector": sector or "Other", "industry": industry or "Other"})
     UNIVERSE_PATH.write_text(json.dumps({"updated": str(pd.Timestamp.now(tz=config.TZ)), "stocks": rows},
@@ -141,6 +142,25 @@ def universe() -> list[str]:
         return refresh_universe()
     except Exception:
         return list(config.UNIVERSE)
+
+
+THNDR_HIDE_PATH = config.DATA_DIR / "thndr_hidden.json"
+
+
+def thndr_hidden() -> list[str]:
+    """أسهم المستخدم شالها بنفسه لأنها مش ظاهرة عنده في ثاندر."""
+    if THNDR_HIDE_PATH.exists():
+        return json.loads(THNDR_HIDE_PATH.read_text(encoding="utf-8"))
+    return []
+
+
+def set_thndr_hidden(symbols) -> None:
+    THNDR_HIDE_PATH.write_text(json.dumps(sorted(set(symbols)), ensure_ascii=False), encoding="utf-8")
+
+
+def thndr_universe() -> list[str]:
+    hidden = set(thndr_hidden())
+    return [s for s in universe() if s not in hidden]
 
 
 def sectors() -> dict[str, str]:

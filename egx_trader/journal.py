@@ -16,12 +16,7 @@ TOP_N = 5
 
 
 def load() -> list[dict]:
-    if not PATH.exists():
-        return []
-    try:
-        return json.loads(PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    return config.read_json_safe(PATH, [])
 
 
 def record(snap: pd.DataFrame, decision_complete: bool) -> int:
@@ -37,7 +32,7 @@ def record(snap: pd.DataFrame, decision_complete: bool) -> int:
         rows.append({"date": date, "rank": int(r["الترتيب"]), "symbol": r["السهم"], "prob": float(r["الاحتمالية"]),
                      "price_2pm": float(r["السعر"]), "verdict": r["الحكم"],
                      "recorded_at": str(pd.Timestamp.now(tz=config.TZ))[:16]})
-    PATH.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    config.write_json_safe(PATH, rows)
     return len(top)
 
 

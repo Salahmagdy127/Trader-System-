@@ -12,24 +12,22 @@ PATH = config.DATA_DIR / "trades.json"
 
 
 def load() -> list[dict]:
-    if not PATH.exists():
-        return []
-    try:
-        return json.loads(PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    return config.read_json_safe(PATH, [])
 
 
 def save(trades: list[dict]) -> None:
-    PATH.write_text(json.dumps(trades, ensure_ascii=False, indent=1), encoding="utf-8")
+    config.write_json_safe(PATH, trades)
 
 
-def add(symbol: str, entry_price: float, qty: int, entry_date: str) -> None:
+def add(symbol: str, entry_price: float, qty: int, entry_date: str,
+        target_pct: float | None = None, stop_pct: float | None = None) -> None:
     c = config.SWING
+    tp = target_pct if target_pct is not None else c["target_pct"]
+    sl = stop_pct if stop_pct is not None else c["stop_pct"]
     trades = load()
     trades.append({"id": uuid.uuid4().hex[:8], "symbol": symbol, "entry_price": float(entry_price), "qty": int(qty),
-                   "entry_date": entry_date, "target": round(entry_price * (1 + c["target_pct"] / 100), 3),
-                   "stop": round(entry_price * (1 - c["stop_pct"] / 100), 3), "status": "open"})
+                   "entry_date": entry_date, "target": round(entry_price * (1 + tp / 100), 3),
+                   "stop": round(entry_price * (1 - sl / 100), 3), "status": "open"})
     save(trades)
 
 
@@ -60,10 +58,11 @@ def delete(trade_id: str, password: str) -> bool:
     return True
 
 
-def status(trade: dict, clean: dict) -> dict:
-    """الحالة الحالية + النصيحة."""
+def status(trade: dict, clean: dict, plan: dict | None = None, atr_pct: float | None = None) -> dict:
+    """الحالة الحالية + النصيحة. plan = خطة الخروج المختارة (تأمين/وقف متحرك) → الوقف بيتحدّث كل يوم."""
     d = clean.get(trade["symbol"])
-    out = {"price": None, "pnl_pct": None, "days": None, "advice": "مفيش بيانات", "color": "gray"}
+    out = {"price": None, "pnl_pct": None, "days": None, "advice": "مفيش بيانات", "color": "gray",
+           "stop": trade["stop"], "notes": []}
     if d is None or d.empty:
         return out
     since = d[d.index > pd.Timestamp(trade["entry_date"])]
@@ -73,8 +72,22 @@ def status(trade: dict, clean: dict) -> dict:
     lo = since["low"].min() if len(since) else float("nan")
     pnl = (price / trade["entry_price"] - 1) * 100
     out.update(price=price, pnl_pct=pnl, days=days)
+    dyn_hit = False
+    if plan and len(since):
+        from . import forecast
+        atr = atr_pct if atr_pct and atr_pct == atr_pct else 3.0
+        # الوقف المتحدّث بأعلى سعر لحد امبارح، ونشوف النهارده نزل تحته ولا لأ
+        peak_prev = float(since["high"].iloc[:-1].max()) if len(since) > 1 else trade["entry_price"]
+        adv = forecast.exit_advice(trade["entry_price"], price, max(peak_prev, trade["entry_price"]), days, atr, plan)
+        out["stop"] = max(trade["stop"], adv["stop"])
+        out["notes"] = adv["notes"]
+        dyn_hit = float(since["low"].iloc[-1]) <= out["stop"] and out["stop"] > trade["stop"]
     if pd.notna(lo) and lo <= trade["stop"]:
         out.update(advice="🛑 ضرب الوقف — اخرج فورًا", color="red")
+    elif dyn_hit:
+        out.update(advice="🔒 نزل تحت الوقف المتحدّث — بيع واحمي مكسبك", color="red")
+    elif plan and plan.get("cut_day") and days >= plan["cut_day"] and pnl < plan.get("cut_min", 0):
+        out.update(advice=f"⏱️ عدّى {plan['cut_day']} جلسات ولسه خسران — اخرج بدري", color="orange")
     elif pd.notna(hi) and hi >= trade["target"]:
         out.update(advice="🎯 وصل الهدف — بيع", color="green")
     elif days >= config.SWING["horizon"]:

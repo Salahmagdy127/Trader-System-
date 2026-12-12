@@ -9,7 +9,11 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from egx_trader import config, data, features as F, journal, model, news, portfolio, signals
+import os
+import threading
+import time
+
+from egx_trader import config, data, engine, features as F, forecast, journal, model, news, notify, portfolio, signals
 
 st.set_page_config(page_title="رادار الأسهم", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 
@@ -50,6 +54,10 @@ div[data-testid="stSegmentedControl"], .stSegmentedControl { direction:rtl; }
 .sec .n { font-size:.85rem; color:var(--muted); }
 .note { display:flex; gap:10px; align-items:flex-start; padding:12px 16px; border-radius:14px; font-size:.95rem; line-height:1.9; margin:0 0 6px; color:var(--text); }
 .note.g { background:var(--gbg); } .note.b { background:var(--bbg); } .note.a { background:var(--abg); }
+.note.r { background:var(--rbg); color:var(--r); }
+.pk.strong { border:2px solid #f2b705; }
+.star { margin-left:4px; }
+
 .box { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px 20px; box-shadow:0 1px 2px rgba(16,24,40,.04); margin-bottom:12px; }
 .box h4 { margin:0 0 10px; font-size:1rem; font-weight:700; padding:0; }
 .pk { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px; box-shadow:0 1px 2px rgba(16,24,40,.04); }
@@ -61,6 +69,9 @@ div[data-testid="stSegmentedControl"], .stSegmentedControl { direction:rtl; }
 .pr { display:flex; align-items:baseline; gap:8px; margin:10px 0 12px; }
 .pr .v { font-size:1.6rem; font-weight:700; color:var(--text); font-variant-numeric:tabular-nums; }
 .up { color:var(--g); } .dn { color:var(--r); }
+.tbl { width:100%; border-collapse:collapse; font-size:13px; margin:4px 0 6px; }
+.tbl th, .tbl td { padding:5px 8px; border-bottom:1px solid rgba(128,128,128,.2); text-align:right; }
+.tbl th { font-weight:600; opacity:.75; }
 .chg { font-size:.9rem; font-weight:600; }
 .mt { display:flex; justify-content:space-between; font-size:.86rem; color:var(--muted); }
 .mt b { color:var(--text); font-size:.95rem; }
@@ -70,6 +81,15 @@ div[data-testid="stSegmentedControl"], .stSegmentedControl { direction:rtl; }
 .lv { background:var(--soft); border-radius:12px; padding:8px 6px; text-align:center; }
 .lv .k { font-size:.75rem; color:var(--muted); } .lv .x { font-weight:700; color:var(--text); font-variant-numeric:tabular-nums; }
 .lv.g .x { color:var(--g); } .lv.r .x { color:var(--r); }
+.fc { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:.82rem; color:var(--muted); margin-top:8px; }
+.fc b { font-variant-numeric:tabular-nums; }
+.fc .risk { font-weight:700; color:var(--text); }
+.nw { padding:9px 0; border-bottom:1px solid var(--line); }
+.nw:last-child { border-bottom:0; }
+.nw a { color:var(--text); text-decoration:none; } .nw a:hover { text-decoration:underline; }
+.nw .meta { font-size:.78rem; color:var(--muted); display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:3px; }
+.tag { font-size:.72rem; padding:1px 8px; border-radius:999px; background:var(--soft); color:var(--text); }
+.tag.t1 { background:var(--gbg); color:var(--g); }
 .ft { margin-top:12px; font-size:.84rem; color:var(--muted); }
 .ft b { color:var(--text); }
 .empty { background:var(--card); border:1px dashed #d5d9e0; border-radius:18px; padding:28px; text-align:center; color:var(--muted); line-height:1.9; }
@@ -102,6 +122,20 @@ div[role="radiogroup"] { direction:rtl; gap:14px; }
 label[data-baseweb="checkbox"] { gap:12px; }
 [data-baseweb="tag"] { background:var(--gbg) !important; color:var(--g) !important; border-radius:10px !important; }
 [data-baseweb="tag"] span, [data-baseweb="tag"] svg { color:var(--g) !important; fill:var(--g) !important; }
+@media (max-width: 640px) {
+  .block-container { padding:0.6rem 0.7rem 3rem !important; }
+  .topbar { flex-wrap:wrap; gap:6px; }
+  .topbar .s, .today { display:none; }
+  .hello { font-size:1.25rem !important; }
+  .pk, .box { padding:14px; border-radius:14px; }
+  .pr .v { font-size:1.35rem; }
+  .big { font-size:1.4rem !important; }
+  .lv3 { gap:4px; } .lv { padding:6px 3px; } .lv .x { font-size:.9rem; }
+  .stat { grid-template-columns:repeat(2,1fr); gap:6px; }
+  .fc { font-size:.78rem; }
+  .row { font-size:.88rem; }
+  div[data-testid="stSegmentedControl"] button { padding:2px 8px !important; font-size:.8rem !important; }
+}
 </style>
 """)
 
@@ -174,9 +208,7 @@ def load_state(refresh: bool = False):
             ss.fetched = pd.Timestamp.now(tz=config.TZ)
         if refresh:
             bar = st.progress(0.0, text="بيحدّث الأسعار...")
-            # شموع 15 دقيقة كفاية: الشمعة اليومية بتتبني منها (الإغلاق والحجم متطابقين مع اليومي)
-            data.update_many(syms + [config.INDEX_SYMBOL], "15m", workers=14,
-                             progress=lambda p, s: bar.progress(p, text=f"بيحدّث {s} ..."))
+            engine.refresh_prices(progress=lambda p, s: bar.progress(p, text=f"بيحدّث {s} ..."))
             bar.empty()
             ss.fetched = pd.Timestamp.now(tz=config.TZ)
         elif "fetched" not in ss:
@@ -184,15 +216,10 @@ def load_state(refresh: bool = False):
             p = config.DATA_DIR / f"{config.INDEX_SYMBOL}_15m.pkl"
             ss.fetched = (pd.Timestamp(p.stat().st_mtime, unit="s", tz="UTC").tz_convert(config.TZ)
                           if p.exists() else pd.Timestamp("2000-01-01", tz=config.TZ))
-        daily, hourly, m15 = data.load_all(syms, "1d"), data.load_all(syms, "1h"), data.load_all(syms, "15m")
-        ss.m15 = m15
-        ss.idx_d = data.load_cached(config.INDEX_SYMBOL, "1d")
-        ss.idx_15 = data.load_cached(config.INDEX_SYMBOL, "15m")
-        idx_intra = model.merge_intraday(data.load_cached(config.INDEX_SYMBOL, "1h"), ss.idx_15)
-        intra = {s: model.merge_intraday(hourly.get(s), m15.get(s)) for s in set(hourly) | set(m15)}
-        ss.clean = model.clean_all(daily, hourly, m15)
-        # المؤشرات «زي ما كانت الساعة 2:00» — نفس اللي الموديل اتدرب عليه بالظبط
-        ss.panel = F.daily_panel_asof(ss.clean, intra, F.clean_daily(ss.idx_d, idx_intra), idx_intra)
+        state = engine.build_state()
+        ss.state = state
+        ss.clean, ss.panel, ss.m15 = state["clean"], state["panel"], state["m15"]
+        ss.idx_d, ss.idx_15 = state["idx_d"], state["idx_15"]
         ss.pop("panel_final", None)
         ss.updated = pd.Timestamp.now(tz=config.TZ)
         ss.pop("snap", None)
@@ -258,17 +285,49 @@ load_state()
 if refresh_due():
     load_state(refresh=True)
 ss = st.session_state
-ss.setdefault("cap", 100_000)
-ss.setdefault("maxpos", 5)
-ss.setdefault("auto", True)
-ss.setdefault("risk", 1.0)
+if "cap" not in ss:   # الإعدادات متخزنة في data/settings.json (مشتركة مع العامل اللي بيبعت تنبيهات)
+    _s = engine.settings()
+    ss.cap, ss.maxpos, ss.auto, ss.risk = _s["cap"], _s["maxpos"], _s["auto"], _s["risk"]
 
 
 def stake_amount() -> float:
-    """حجم الصفقة = الأقل بين (رأس المال ÷ عدد الأسهم) و(أقصى خسارة مقبولة ÷ مسافة الوقف) — قاعدة إدارة المخاطر."""
-    return min(ss.cap / ss.maxpos, ss.cap * (ss.risk / 100) / (C["stop_pct"] / 100))
+    """حجم الصفقة = الأقل بين (رأس المال ÷ عدد الأسهم) و(أقصى خسارة مقبولة ÷ مسافة الوقف) × حالة السوق."""
+    reg = engine.market_regime(ss.get("snap_raw"))
+    return engine.stake_amount({**engine.settings(), "cap": ss.cap, "maxpos": ss.maxpos, "risk": ss.risk}, reg["mult"])
+
+
 swing, swing_rep = model.load("swing")
 intra, intra_rep = model.load("intraday")
+fc = forecast.load()   # توقعات الصعود/النزول/الربح + خطة الخروج (python train_forecast.py)
+EXIT_PLAN = (fc or {}).get("exit_plan", {"name": "الخطة الأساسية", "target": C["target_pct"], "stop": C["stop_pct"]})
+
+
+@st.cache_resource
+def news_poller():
+    """خيط في الخلفية بيجيب الأخبار الجديدة من المصادر الموثوقة: كل 3 دقايق وقت السوق، وكل 20 دقيقة غير كده."""
+    def loop():
+        while True:
+            try:
+                news.poll_live()
+            except Exception:
+                pass
+            t = pd.Timestamp.now(tz=config.TZ)
+            market = t.dayofweek not in (4, 5) and 9 * 60 + 30 <= t.hour * 60 + t.minute <= 15 * 60
+            time.sleep(180 if market else 1200)
+    th = threading.Thread(target=loop, daemon=True, name="news-poller")
+    th.start()
+    return th
+
+
+news_poller()
+
+
+@st.cache_resource
+def _train_proc() -> dict:
+    return {}
+
+
+TRAIN_PROC = _train_proc()      # عملية التدريب اللي في الخلفية (لو شغالة)
 
 
 @st.fragment(run_every=30)
@@ -281,20 +340,24 @@ def auto_refresh_watch():
 auto_refresh_watch()
 
 
-def decision_complete(sdate) -> bool:
-    """الترتيب نهائي لو الجلسة بتاعته عدّت الساعة 2:00."""
-    now = pd.Timestamp.now(tz=config.TZ).tz_localize(None)
-    return sdate < now.normalize() or now.hour >= F.DECISION_HOUR
+decision_complete = engine.decision_complete
 
 
 def snapshot():
-    """ترتيب أسهم ثاندر بس (بالجنيه، ومن غير الأسهم اللي المستخدم شالها)."""
+    """ترتيب أسهم ثاندر بس (بالجنيه، ومن غير الأسهم اللي المستخدم شالها) + التوقعات + الأخبار."""
     if "snap" not in ss:
-        allowed = set(data.thndr_universe())
-        panel = ss.panel[ss.panel["symbol"].isin(allowed)]
-        ss.snap, ss.snap_raw = signals.swing_snapshot(panel, swing)
-        journal.record(ss.snap, decision_complete(ss.snap.attrs["date"]))
+        snap, raw = engine.snapshot(ss.state, swing, fc)
+        journal.record(snap, decision_complete(snap.attrs["date"]))
+        ss.snap, ss.snap_raw = snap, raw
+        ss.pop("health", None)
     return ss.snap
+
+
+def paper_health() -> dict:
+    """فترة التجربة: الترشيحات الحقيقية المسجلة مقارنة بالاختبار التاريخي."""
+    if "health" not in ss:
+        ss.health = engine.live_health(ss.clean, swing_rep)
+    return ss.health
 
 
 # ═══════════════════════ الشريط العلوي + التنقل ═══════════════════════
@@ -357,6 +420,8 @@ def countdown_strip():
 .bar{{height:5px;background:#eceef2;border-radius:9px;overflow:hidden;margin-top:6px}}
 .bar i{{display:block;height:100%;width:0;background:#2457c5;border-radius:9px;transition:width .9s linear}}
 .dot{{width:9px;height:9px;border-radius:50%;background:{mdot};display:inline-block}}
+@media(max-width:560px){{.g{{gap:5px}} .c{{padding:8px 8px;min-height:100px;border-radius:12px}} .v{{font-size:16px}}
+.v small{{font-size:11px}} .l{{font-size:10.5px}} .s{{font-size:10px}}}}
 .live{{animation:p 1.6s infinite}} @keyframes p{{0%{{box-shadow:0 0 0 0 rgba(15,143,99,.5)}}70%{{box-shadow:0 0 0 8px rgba(15,143,99,0)}}100%{{box-shadow:none}}}}
 .m{{font-size:18px;font-weight:700;color:#1d2433;margin-top:4px;line-height:1.5}}
 @media (max-width:700px){{.g{{grid-template-columns:1fr}}}}
@@ -428,15 +493,43 @@ def intraday_chart(f: pd.DataFrame, sym: str, thr: float):
 def pick_card(r, stake: float) -> str:
     price, chg, prob = float(r["السعر"]), float(r["التغير %"]), float(r["الاحتمالية"])
     qty = int(stake // price) if price else 0
-    return f"""<div class="pk"><div class="pk-h"><div><div class="sym">{r['السهم']}</div>
+    star = '<span class="star" title="فرصة قوية: 40% أو أكتر">⭐</span>' if r.get("⭐") else ""
+    return f"""<div class="pk{' strong' if r.get('⭐') else ''}"><div class="pk-h"><div><div class="sym">{star}{r['السهم']}</div>
 <div class="nm"><bdi>{r['الاسم']}</bdi></div></div>{badge(r['الحكم'])}</div>
 <div class="pr"><span class="v">{price:.2f}</span><span class="chg {tone(chg)}">{pct(chg)}</span><span class="small">النهارده</span></div>
 <div class="mt"><span>فرصة يوصل {ltr(TP_S)} قبل {ltr(SL_S)}</span><b>{prob:.0%}</b></div>
 <div class="bar"><i style="width:{min(prob / .6, 1) * 100:.0f}%"></i></div>
 <div class="lv3"><div class="lv"><div class="k">اشتري عند</div><div class="x">{price:.2f}</div></div>
-<div class="lv g"><div class="k">الهدف</div><div class="x">{price * (1 + C['target_pct'] / 100):.2f}</div></div>
+<div class="lv g"><div class="k">الهدف</div><div class="x">{price * (1 + EXIT_PLAN['target'] / 100):.2f}</div></div>
 <div class="lv r"><div class="k">الوقف</div><div class="x">{price * (1 - C['stop_pct'] / 100):.2f}</div></div></div>
+{forecast_lines(r, qty)}
 <div class="ft">الكمية المقترحة ≈ <b>{qty:,}</b> سهم ({stake:,.0f} ج) · أقصى مدة {C['horizon']} جلسات</div></div>"""
+
+
+def forecast_lines(r, qty: int) -> str:
+    """سطرين في الكارت: التوقع + المخاطرة + الأخبار."""
+    if "الربح المتوقع %" not in r or pd.isna(r.get("الربح المتوقع %")):
+        return ""
+    price = float(r["السعر"])
+    value = qty * price
+    trader = bool(engine.settings().get("thndr_trader"))
+    e = engine.exp_for_size(float(r["الربح المتوقع %"]), value, trader) if value else float(r["الربح المتوقع %"])
+    per = price * e / 100
+    news_s = r.get("الأخبار", "—")
+    out = (f'<div class="fc"><span>🔮 متوقع يوصل لحد <b class="up">{price * (1 + r["هيوصل %"] / 100):.2f}</b></span>'
+           f'<span>الربح المتوقع/سهم بعد الرسوم <b class="{tone(per)}">{per:+.2f} ج</b>'
+           f'{f" (≈ {per * qty:+,.0f} ج)" if qty else ""}</span></div>'
+           f'<div class="fc"><span class="risk">{r["المخاطرة"]}</span>'
+           f'<span>📰 {news_s}</span></div>')
+    if value:
+        cost = engine.round_trip_cost_pct(value, trader)
+        warn = ' — <b class="dn">أكبر من المكسب المتوقع</b>' if e <= 0 else ""
+        out += f'<div class="fc"><span>🧾 رسوم ثاندر ≈ {cost:.2f}% ({cost * value / 100:,.0f} ج){warn}</span>' \
+               f'<span>🏷️ {escape(str(r.get("_sector", "")))}</span></div>'
+        liq = engine.liquidity_note(value, r.get("_value20"))
+        if liq:
+            out += f'<div class="fc"><span>{liq}</span></div>'
+    return out
 
 
 def breadth_strip(snap):
@@ -475,7 +568,8 @@ def execution_box(price: float, target: float, stop: float, qty: int):
     html(f"""<div class="box"><h4>📱 إزاي تنفّذها على ثاندر</h4>
 <div class="why">1️⃣ <span>بين 2:00 و2:25: أمر <b>شراء بسعر محدد</b> عند ≈ <b>{price:.2f}</b> ({qty:,} سهم)، صالح لـ<b>يوم واحد</b>.</span></div>
 <div class="why">2️⃣ <span>أول ما يتنفّذ: أمر <b>بيع بسعر محدد</b> عند الهدف <b class="up">{target:.2f}</b>، صالح <b>لحد الإلغاء</b>.</span></div>
-<div class="why">3️⃣ <span>سجّل الصفقة في «صفقاتي». لو السهم قفل تحت <b class="dn">{stop:.2f}</b> → بيع.</span></div>
+<div class="why">3️⃣ <span>سجّل الصفقة في «صفقاتي». لو السهم قفل تحت <b class="dn">{stop:.2f}</b> → بيع.
+{f"ولو طلع لـ <b>{price * (1 + EXIT_PLAN['be_at'] / 100):.2f}</b> → الوقف يطلع لسعر الشراء (البرنامج هيفكّرك)." if EXIT_PLAN.get('be_at') else ''}</span></div>
 <div class="why">4️⃣ <span>بعد {C['horizon']} جلسات من غير هدف ولا وقف → بيع حتى لو خسران.
 <b>متتحولش لمستثمر طويل الأجل</b> عشان السهم نزل.</span></div>
 <div class="small" style="margin-top:6px">ليه سعر محدد؟ أمر «سعر السوق» بياخد من كذا عرض لحد ما يكمّل كميتك، وفي الأسهم قليلة السيولة متوسطك بيطلع أغلى.</div>
@@ -491,6 +585,14 @@ def page_home():
     countdown_strip()
 
     picks = snap[snap["الحكم"].str.contains("صالح")]
+    fr = engine.freshness(ss.state)
+    if not fr["ok"]:
+        note("r", "⛔", f"<b>الأسعار مش محدّثة — متاخدش قرار دلوقتي.</b> {fr['msg']}")
+    health = paper_health()
+    if health["level"] in ("wait", "warn", "bad"):
+        icon, cls = {"wait": ("🧪", "b"), "warn": ("🩺", "a"), "bad": ("🛑", "r")}[health["level"]]
+        note(cls, icon, f"<b>فترة التجربة:</b> {health['verdict']}. "
+                        + ("اشتغل بمبالغ صغيرة أو على الورق لحد ما الأداء الحقيقي يثبت." if health["level"] == "wait" else ""))
     if sdate == today and mstate == "closing":
         note("g", "✅", "<b>ده وقت الشراء.</b> الترتيب نهائي — اشتري الفرص اللي تحت على ثاندر دلوقتي لحد 2:25.")
     elif sdate == today and mstate == "open":
@@ -505,13 +607,35 @@ def page_home():
     if picks.empty:
         html('<div class="empty">مفيش فرص قوية النهارده.<br><b>عدم الشراء قرار كمان</b> — شوف قايمة كل الأسهم تحت.</div>')
     else:
-        sectors = data.sectors()
-        sec_counts = picks["السهم"].map(lambda s: sectors.get(s, "")).value_counts()
-        dup = sec_counts[(sec_counts >= 2) & (sec_counts.index != "")]
-        if len(dup):
-            note("a", "🧺", f"أكتر من فرصة في نفس القطاع (<b>{'، '.join(dup.index)}</b>). "
-                            "متحطش فلوسك كلها في قطاع واحد — لو هتشتري أكتر من سهم، نوّع.")
+        conc = engine.concentration(list(picks["السهم"].head(3)), snap)
+        if conc:
+            note("a", "🧺", f"<b>{' و'.join(conc['same'])}</b> من نفس القطاع (<b>{conc['sector']}</b>) — لو خبر وحش جه للقطاع "
+                            "هيقعوا مع بعض. متحطش فلوسك كلها في قطاع واحد."
+                            + (f" أقرب بديل من قطاع تاني: <b>{conc['alt']}</b>." if conc["alt"] else ""))
         stake = stake_amount()
+        reg = engine.market_regime(ss.snap_raw)
+        if reg["weak"]:
+            note("a", "📉", reg["msg"])
+        cur_s = engine.settings()
+        if cur_s.get("small_mode"):
+            res = engine.small_pick(snap, cur_s, stake, [t for t in portfolio.load() if t["status"] == "open"])
+            skipped = ("<br><span class='small'>اتخطّينا: " + " · ".join(f"{a} ({b})" for a, b in res["skipped"]) + "</span>"
+                       if res["skipped"] else "")
+            if res["busy"]:
+                note("a", "💼", f"<b>وضع المبلغ الصغير:</b> معاك صفقة مفتوحة في <b>{res['busy']['symbol']}</b> — "
+                                "مفيش شراء جديد لحد ما تقفلها.")
+            elif res["pick"] is not None:
+                pr = res["pick"]
+                q = int(stake // float(pr["السعر"]))
+                note("g", "🎯", f"<b>وضع المبلغ الصغير ({engine.STYLES[cur_s.get('style', 'active')]}):</b> "
+                                f"اشتري <b>{pr['السهم']}</b> بس — حوالي <b>{q:,} سهم</b> ({q * float(pr['السعر']):,.0f} ج). "
+                                f"الباقي للعرض بس.{skipped}")
+            else:
+                note("a", "✋", f"<b>وضع المبلغ الصغير:</b> مفيش فرصة النهارده تستاهل الرسوم — عدم الشراء قرار كمان.{skipped}")
+        else:
+            note("g", "🧺", f"<b>قسّم فلوس النهارده على أول {min(3, len(picks))} فرص بالتساوي</b> (≈ {stake:,.0f} ج لكل سهم) "
+                            "بدل ما تحطها كلها في سهم واحد — في الاختبار ده رفع العائد السنوي من 54% لـ 93% بنفس المخاطرة تقريبًا."
+                            + (" الأسهم اللي عليها ⭐ فرصتها 40% أو أكتر (تاريخيًا كسبت 70% من المرات)." if picks["⭐"].any() else ""))
         cols = st.columns(3, gap="small")
         for i, (_, r) in enumerate(picks.head(6).iterrows()):
             with cols[i % 3]:
@@ -521,28 +645,43 @@ def page_home():
         if len(picks) >= 2:
             st.button("⚖️ قارن الفرص دي ببعض", on_click=go_to(PAGES[2], cmp=list(picks["السهم"].head(4))))
 
+    live_news_section(list(snap["السهم"]), dict(zip(snap["السهم"], snap["الاسم"])))
+
     sec("📋 كل الأسهم", "مرتبة من الأقوى للأضعف")
     f1, f2 = st.columns([1, 2])
     with f1:
         q = st.text_input("ابحث", placeholder="🔎 ابحث باسم السهم أو الرمز", label_visibility="collapsed")
     with f2:
-        flt = st.segmented_control("الفلتر", ["الكل", "فرصة", "راقب", "ابعد"], default="الكل", key="flt",
+        flt = st.segmented_control("الفلتر", ["الكل", "⭐ قوية", "فرصة", "راقب", "ابعد"], default="الكل", key="flt",
                                    label_visibility="collapsed")
     view = snap.copy()
     key = {"فرصة": "صالح", "راقب": "راقب", "ابعد": "بلاش"}.get(flt or "الكل")
     if key:
         view = view[view["الحكم"].str.contains(key)]
+    if flt == "⭐ قوية":
+        view = view[view["⭐"]]
+    view = view.assign(الحكم=np.where(view["⭐"], "⭐ " + view["الحكم"], view["الحكم"]))
     if q:
         view = view[view["السهم"].str.contains(q.upper()) | view["الاسم"].str.contains(q, case=False)]
     view = view.assign(الحكم=view["الحكم"].str.replace("صالح", "فرصة").str.replace("بلاش", "ابعد"))
-    st.dataframe(view[["الترتيب", "السهم", "الاسم", "الحكم", "السعر", "التغير %", "أسبوع %", "الاحتمالية"]],
+    cols = ["الترتيب", "السهم", "الاسم", "الحكم", "السعر", "التغير %", "الاحتمالية"]
+    if "المخاطرة" in view:
+        cols += ["هيوصل %", "أوحش سيناريو %", "ربح السهم ج", "المخاطرة"]
+    cols += ["الأخبار"]
+    st.dataframe(view[cols],
                  hide_index=True, width="stretch", height=min(42 + 35 * len(view), 560), column_config={
                      "الترتيب": st.column_config.NumberColumn("#", format="%d", width="small"),
                      "السهم": st.column_config.TextColumn(width="small"),
                      "السعر": st.column_config.NumberColumn(format="%.2f"),
                      "التغير %": st.column_config.NumberColumn("النهارده %", format="%+.2f"),
-                     "أسبوع %": st.column_config.NumberColumn("أسبوع %", format="%+.1f"),
                      "الاحتمالية": st.column_config.ProgressColumn("فرصة الهدف", format="percent", min_value=0, max_value=0.6),
+                     "هيوصل %": st.column_config.NumberColumn("متوقع يطلع %", format="%+.1f",
+                                                              help="أعلى سعر متوقع خلال 6 جلسات (التوقع الوسط)"),
+                     "أوحش سيناريو %": st.column_config.NumberColumn("ممكن ينزل %", format="%+.1f",
+                                                                     help="السيناريو الوحش: 2 من كل 10 مرات بينزل أكتر من كده"),
+                     "ربح السهم ج": st.column_config.NumberColumn("الربح المتوقع/سهم", format="%+.2f ج",
+                                                                  help="متوسط صافي الربح للسهم الواحد بخطة البرنامج بعد العمولة"),
+                     "الأخبار": st.column_config.TextColumn("أخبار 5 أيام", width="small"),
                  })
     html('<div class="small">أداة مساعدة مبنية على اختبار تاريخي — مش نصيحة استثمارية.</div>')
 
@@ -562,7 +701,7 @@ def page_stock():
     rank = int(r["الترتيب"]) if pd.notna(r["الترتيب"]) else None
     rec = model.rank_record(swing, rank) if rank else None
     price, chg, prob = float(r["السعر"]), float(r["التغير %"]), float(r["الاحتمالية"])
-    target, stop = price * (1 + C["target_pct"] / 100), price * (1 - C["stop_pct"] / 100)
+    target, stop = price * (1 + EXIT_PLAN["target"] / 100), price * (1 - C["stop_pct"] / 100)
     sector = data.sectors().get(sym, "")
 
     html(f"""<div class="box"><div class="head"><div>
@@ -587,8 +726,10 @@ def page_stock():
 <div class="row"><span class="k">أقصى مدة</span><span class="x">{C['horizon']} جلسات</span></div>
 <div class="row"><span class="k">الكمية</span><span class="x">{qty:,} سهم ≈ {qty * price:,.0f} ج</span></div>
 <div class="row"><span class="k">أقصى خسارة متوقعة</span><span class="x dn">≈ {qty * (price - stop):,.0f} ج</span></div>{hist}</div>""")
+        forecast_box(r, price, qty, float(p["atr_pct"]))
         if "صالح" in r["الحكم"]:
             execution_box(price, target, stop, qty)
+        exit_box(price, float(p["atr_pct"]))
         pos, neg = signals.explain(swing, prow)[0]
         rows = "".join(f"<div class='why'><span class='up'>▲</span>{n}</div>" for n, _, _ in pos)
         rows += "".join(f"<div class='why'><span class='dn'>▼</span>{n}</div>" for n, _, _ in neg)
@@ -620,26 +761,107 @@ def page_stock():
         news_box(sym)
 
 
-EV_LABELS = {"earn": ("أرباح/نتائج", "b"), "div": ("توزيعات", "g"), "bonus": ("مجانية/تجزئة", "g"),
-             "capital": ("زيادة رأس مال", "a"), "deal": ("صفقة/عقد", "g"), "bad": ("سلبي", "r")}
+def forecast_box(r, price: float, qty: int, atr_pct: float):
+    """التوقعات: هيوصل لفين / ممكن ينزل لفين / الربح المتوقع للسهم الواحد + المخاطرة."""
+    if fc is None or pd.isna(r.get("الربح المتوقع %")):
+        return
+    up50, up80, dn20, exp = (float(r[k]) for k in ("هيوصل %", "أحسن سيناريو %", "أوحش سيناريو %", "الربح المتوقع %"))
+    per = price * exp / 100
+    cs = fc.get("class_stats", {}).get(r["المخاطرة"])
+    hist = (f'<div class="small" style="margin-top:6px">تاريخيًا الأسهم في الفئة دي: كسبت {cs["win"]:.0%} من المرات · '
+            f'متوسط الصفقة {pct(cs["avg_net"])} بعد العمولة.</div>') if cs else ""
+    warn = ""
+    if dn20 < -C["stop_pct"]:
+        warn = (f'<div class="small" style="margin-top:4px">⚠️ النزول المتوقع في السيناريو الوحش ({pct(dn20)}) أعمق من الوقف '
+                f'({pct(-C["stop_pct"])}) — احتمال يضرب الوقف من هزة عادية.</div>')
+    html(f"""<div class="box"><h4>🔮 التوقعات (6 جلسات)</h4>
+<div class="row"><span class="k">متوقع يوصل لحد</span><span class="x up">{price * (1 + up50 / 100):.2f} ({pct(up50)})</span></div>
+<div class="row"><span class="k">لو ماشي كويس ممكن يوصل</span><span class="x up">{price * (1 + up80 / 100):.2f} ({pct(up80)})</span></div>
+<div class="row"><span class="k">لو ماشي وحش ممكن ينزل لحد</span><span class="x dn">{price * (1 + dn20 / 100):.2f} ({pct(dn20)})</span></div>
+<div class="row"><span class="k">الربح المتوقع للسهم الواحد</span><span class="x {tone(per)}">{per:+.2f} ج ({pct(exp)})</span></div>
+<div class="row"><span class="k">لكميتك ({qty:,} سهم)</span><span class="x {tone(per)}">≈ {per * qty:+,.0f} ج</span></div>
+<div style="margin-top:10px"><span class="badge {'r' if '⚠️' in r['المخاطرة'] else 'a' if '🔥' in r['المخاطرة'] else 'g'}">{r['المخاطرة']}</span></div>
+<div class="small" style="margin-top:6px">{r['_risk_why']}</div>{hist}{warn}
+<div class="small" style="margin-top:6px;opacity:.8">«متوقع يوصل» = نص المرات بيعدّيه · «لو ماشي كويس/وحش» = 2 من كل 10 مرات بيعدّيه.
+الربح المتوقع = متوسط اللي حصل فعلًا تاريخيًا للأسهم اللي في نفس مستوى التوقع (بعد العمولة) — الصفقة الواحدة ممكن تكسب أو تخسر.</div></div>""")
+
+
+def ago_text(t: pd.Timestamp) -> str:
+    m = int((pd.Timestamp.now(tz=config.TZ) - t).total_seconds() // 60)
+    return "دلوقتي" if m < 1 else f"من {m} دقيقة" if m < 60 else f"من {m // 60} ساعة" if m < 1440 else f"من {m // 1440} يوم"
+
+
+def exit_box(price: float, atr_pct: float):
+    """إمتى تخرج — حسب خطة الخروج اللي كسبت في الاختبار التاريخي."""
+    plan = EXIT_PLAN
+    tp, sl = price * (1 + plan["target"] / 100), price * (1 - plan["stop"] / 100)
+    steps = [f"🎯 لو وصل <b class='up'>{tp:.2f}</b> (+{plan['target']:g}%) → بيع بالمكسب.",
+             f"🛑 لو قفل تحت <b class='dn'>{sl:.2f}</b> (−{plan['stop']:g}%) → بيع فورًا، متستناش يرجع."]
+    if plan.get("be_at"):
+        steps.append(f"🔒 لو طلع لـ <b>{price * (1 + plan['be_at'] / 100):.2f}</b> (+{plan['be_at']:g}%) → "
+                     f"ارفع الوقف لسعر الشراء <b>{price * (1 + config.COST_PCT / 100):.2f}</b> — كده مبقتش هتخسر.")
+    if plan.get("trail_at"):
+        steps.append(f"📈 لو طلع فوق <b>{price * (1 + plan['trail_at'] / 100):.2f}</b> (+{plan['trail_at']:g}%) → "
+                     f"خلّي الوقف دايمًا أقل من أعلى سعر وصله بـ <b>{plan['trail_atr'] * atr_pct:.1f}%</b> (وقف متحرك بيحمي المكسب).")
+    if plan.get("cut_day"):
+        steps.append(f"⏱️ لو عدّى {plan['cut_day']} جلسات ولسه خسران → اخرج بدري.")
+    steps.append(f"⏳ بعد {C['horizon']} جلسات من غير هدف ولا وقف → بيع.")
+    rows = "".join(f"<div class='why'><span>{s}</span></div>" for s in steps)
+    html(f'<div class="box"><h4>🚪 إمتى تخرج؟</h4>{rows}<div class="small" style="margin-top:6px">'
+         f'الخطة دي «{escape(plan["name"])}» — اتختارت لأنها كسبت أكتر في الاختبار على الترشيحات القديمة. '
+         f'«صفقاتي» بتحسب الوقف المتحدّث لوحدها كل يوم.</div></div>')
 
 
 def news_box(sym: str):
     df = news.recent(sym, 10)
+    s = news.summary(sym, days=5)
+    polled = news.last_polled()
+    head = (f'<div class="small" style="margin-bottom:6px">آخر 5 أيام: <b>{s["n"]}</b> خبر · {s["label"]}'
+            f'{" · اتحدّثت " + ago_text(polled) if polled is not None else ""}</div>')
     if df.empty:
-        html('<div class="box"><h4>📰 آخر الأخبار</h4><div class="small">مفيش أخبار متسجلة للسهم ده لسه.</div></div>')
+        html(f'<div class="box"><h4>📰 آخر الأخبار</h4>{head}<div class="small">مفيش أخبار متسجلة للسهم ده من المصادر الموثوقة.</div></div>')
         return
     rows = ""
     for _, n in df.iterrows():
-        tags = "".join(f'<span class="badge {EV_LABELS[k][1]}" style="font-size:.72rem">{EV_LABELS[k][0]}</span>'
-                       for k in EV_LABELS if n.get(k, 0))
+        tg = "".join(f'<span class="tag">{t}</span>' for t in news.tags(n))
+        extra = ""
+        if pd.notna(n.get("pct")) and n.get("pct"):
+            extra += f'<span class="tag">{n["pct"]:g}%</span>'
+        if pd.notna(n.get("div_amt")) and n.get("div_amt"):
+            extra += f'<span class="tag t1">{n["div_amt"]:g} ج/سهم</span>'
+        mood = "🟢" if n["tone"] >= 0.25 else "🔴" if n["tone"] <= -0.25 else "⚪"
         age = (now.tz_localize(None) - n["ts"])
-        ago = (f"من {int(age.total_seconds() // 3600)} ساعة" if age < pd.Timedelta(days=1)
+        ago = (f"من {max(int(age.total_seconds() // 60), 1)} دقيقة" if age < pd.Timedelta(hours=1)
+               else f"من {int(age.total_seconds() // 3600)} ساعة" if age < pd.Timedelta(days=1)
                else f"من {age.days} يوم" if age < pd.Timedelta(days=30) else f"{n['ts']:%Y-%m-%d}")
-        rows += (f'<div class="why" style="align-items:flex-start;flex-direction:column;gap:2px">'
-                 f'<div>{escape(str(n["t"]))}</div><div class="small" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
-                 f'{escape(str(n.get("src", "")))} · {ago} {tags}</div></div>')
-    html(f'<div class="box"><h4>📰 آخر الأخبار</h4>{rows}</div>')
+        trust = f'<span class="tag t1">رسمي</span>' if n.get("trust", 0) >= 1 else ""
+        title = escape(str(n["t"]))
+        link = str(n.get("link") or "")
+        title = f'<a href="{escape(link)}" target="_blank" rel="noopener">{title}</a>' if link.startswith("http") else title
+        rows += (f'<div class="nw"><div>{mood} {title}</div><div class="meta">{escape(str(n.get("src", "")))} {trust} · {ago} '
+                 f'{tg}{extra}</div></div>')
+    html(f'<div class="box"><h4>📰 آخر الأخبار</h4>{head}{rows}'
+         f'<div class="small" style="margin-top:8px">من مصادر موثوقة بس (صحافة مالية + جهات رسمية) · دوس على الخبر يفتح من المصدر.</div></div>')
+
+
+def live_news_section(symbols: list[str], names: dict):
+    df = news.latest_all(symbols, hours=48, n=8)
+    polled = news.last_polled()
+    sec("📰 أخبار الشركات (آخر 48 ساعة)", f"بتتحدّث كل 3 دقايق وقت السوق{' · آخر تحديث ' + ago_text(polled) if polled is not None else ''}")
+    if df.empty:
+        html('<div class="empty">مفيش أخبار جديدة عن أسهم ثاندر في آخر يومين.</div>')
+        return
+    rows = ""
+    for _, n in df.iterrows():
+        mood = "🟢" if n["tone"] >= 0.25 else "🔴" if n["tone"] <= -0.25 else "⚪"
+        tg = "".join(f'<span class="tag">{t}</span>' for t in news.tags(n))
+        link = str(n.get("link") or "")
+        title = escape(str(n["t"]))
+        title = f'<a href="{escape(link)}" target="_blank" rel="noopener">{title}</a>' if link.startswith("http") else title
+        rows += (f'<div class="nw"><div>{mood} <b>{n["symbol"]}</b> · {title}</div>'
+                 f'<div class="meta">{escape(names.get(n["symbol"], ""))} · {escape(str(n.get("src", "")))} · '
+                 f'{ltr(f"{n.ts:%H:%M}")} {DAYS_AR[n.ts.dayofweek]} {tg}</div></div>')
+    html(f'<div class="box">{rows}</div>')
 
 
 # ═══════════════════════ 3) مقارنة ═══════════════════════
@@ -760,7 +982,7 @@ def page_trades():
             if t_price <= 0 or t_qty <= 0:
                 st.error("اكتب سعر الشراء والكمية الأول.")
             else:
-                portfolio.add(t_sym, t_price, t_qty, str(t_date))
+                portfolio.add(t_sym, t_price, t_qty, str(t_date), EXIT_PLAN["target"], EXIT_PLAN["stop"])
                 st.rerun()
     trades = portfolio.load()
     open_t = [t for t in trades if t["status"] == "open"]
@@ -768,7 +990,8 @@ def page_trades():
     if not open_t:
         html('<div class="empty">مفيش صفقات مفتوحة. لما تشتري سهم سجّله فوق.</div>')
     for t in open_t:
-        s = portfolio.status(t, ss.clean)
+        atr = ss.snap_raw.set_index("symbol")["atr_pct"].get(t["symbol"]) if "atr_pct" in ss.snap_raw else None
+        s = portfolio.status(t, ss.clean, EXIT_PLAN, atr)
         pv = s["pnl_pct"] or 0
         cls = {"red": "r", "green": "g", "orange": "a"}.get(s["color"], "a")
         html(f"""<div class="box"><div class="head"><div style="display:flex;gap:10px;align-items:center">
@@ -778,8 +1001,9 @@ def page_trades():
 <div class="lv"><div class="k">اشتريت بـ</div><div class="x">{t['entry_price']:.2f}</div></div>
 <div class="lv"><div class="k">دلوقتي</div><div class="x">{s['price'] or 0:.2f}</div></div>
 <div class="lv g"><div class="k">الهدف</div><div class="x">{t['target']:.2f}</div></div>
-<div class="lv r"><div class="k">الوقف</div><div class="x">{t['stop']:.2f}</div></div>
+<div class="lv r"><div class="k">الوقف {'(اتحدّث)' if s['stop'] > t['stop'] else ''}</div><div class="x">{s['stop']:.2f}</div></div>
 <div class="lv"><div class="k">جلسات عدّت</div><div class="x">{s['days']} من {C['horizon']}</div></div></div>
+{''.join(f'<div class="small" style="margin-top:6px">{n}</div>' for n in s['notes'])}
 <div class="ft">تاريخ الشراء {ltr(t['entry_date'])}</div></div>""")
         x1, x2, _ = st.columns([1, 1, 4])
         if x1.button("✔️ بعت السهم", key="c" + t["id"]):
@@ -825,6 +1049,30 @@ def page_results():
     if (part or "📒").startswith("📒"):
         note("b", "ℹ️", "كل يوم بعد الساعة 2:00 البرنامج <b>بيسجّل أعلى 5 أسهم لوحده</b>، وبعد ما المدة تخلص بيحسب حصل إيه فعلًا. "
                         "ده أصدق اختبار، لأن الترشيح بيتسجّل قبل ما النتيجة تبان.")
+        h = paper_health()
+        first = pd.Timestamp(h["first"]) if h["first"] else None
+        weeks = (now.tz_localize(None) - first).days / 7 if first is not None else 0
+        cls = {"ok": "g", "warn": "a", "bad": "r"}.get(h["level"], "b")
+        cmp_txt = (f"الحقيقي: كسبان <b>{h['win']:.0%}</b> · متوسط <b>{pct(h['net'])}</b> &nbsp;|&nbsp; "
+                   f"الاختبار: كسبان {h['exp_win']:.0%} · متوسط {pct(h['exp_net'])}") if h["win"] is not None else ""
+        html(f"""<div class="box"><h4>🧪 فترة التجربة على الورق</h4>
+<div class="row"><span class="k">بدأت</span><span class="x">{ltr(h['first'] or '—')} ({weeks:.0f} أسبوع)</span></div>
+<div class="row"><span class="k">صفقات خلصت (أعلى 3)</span><span class="x">{h.get('n3', 0)} من 30 مطلوبين</span></div>
+<div class="bar"><i style="width:{min(h.get('n3', 0) / 30, 1) * 100:.0f}%"></i></div>
+<div class="note {cls}" style="margin-top:10px">{h['verdict']}</div>
+<div class="small">{cmp_txt}</div>
+<div class="small" style="margin-top:6px">القاعدة: متحطش مبالغ كبيرة غير لما يبقى فيه 30 صفقة خلصانة على الأقل والأداء الحقيقي قريب من الاختبار
+(4–8 أسابيع تقريبًا). البرنامج بيسجّل لوحده — مش محتاج تعمل حاجة.</div></div>""")
+        sl = engine.slippage()
+        if sl["n"]:
+            v = sl["avg"]
+            rows = "".join(f'<div class="row"><span class="k">{x["symbol"]} · {ltr(x["date"])}</span>'
+                           f'<span class="x {"dn" if x["slip"] > 0.15 else "up" if x["slip"] < -0.15 else ""}">'
+                           f'{x["pick"]:.2f} ← {x["paid"]:.2f} ({x["slip"]:+.2f}%)</span></div>' for x in sl["rows"][-6:])
+            html(f"""<div class="box"><h4>🎯 سعر التنفيذ: اشتريت بكام مقارنة بسعر الترشيح؟</h4>{rows}
+<div class="note {'r' if v >= 0.5 else 'g'}" style="margin-top:10px">في المتوسط ({sl['n']} صفقة) اشتريت
+{'أغلى' if v > 0 else 'أرخص'} بـ <b>{abs(v):.2f}%</b>{' — ده بياكل من المكسب: استخدم أمر محدد السعر وماتطاردش السهم لو طلع' if v >= 0.5 else ''}</div>
+<div class="small">الاختبار بيفترض إنك بتشتري بسعر الساعة 2:00 بالظبط. الفرق ده بيتطرح من مكسبك الحقيقي.</div></div>""")
         jr = journal.evaluate(ss.clean)
         if jr.empty:
             html('<div class="empty">السجل لسه فاضي — هيبدأ يسجّل أول ما تفتح البرنامج بعد الساعة 2:00 في يوم تداول.</div>')
@@ -911,22 +1159,155 @@ def page_results():
 
 
 # ═══════════════════════ 6) الإعدادات ═══════════════════════
+TASK_NAME = "EGX-Radar-Worker"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def bot_username(token: str) -> str:
+    r = notify.call(token, "getMe") if token else {}
+    return (r.get("result") or {}).get("username") or "MyEGXRadar_77_bot"
+
+
+def telegram_box():
+    s = engine.settings()
+    with st.container(border=True):
+        st.markdown("**📲 تنبيهات تليجرام (ليك ولصاحبك)**")
+        uname = bot_username(s["tg_token"])
+        link = f"https://t.me/{uname}"
+        with st.expander("📲 إزاي تدخل على البوت؟", expanded=True):
+            st.markdown(f"1. من الموبايل افتح الرابط ده: **[{'@' + uname}]({link})** — أو دوّر في تليجرام على **@{uname}**.\n"
+                        "2. دوس **Start**.\n"
+                        "3. لو إنت جديد هيقولك «البوت ده خاص» — عادي. صاحب البرنامج هيلاقي اسمك هنا تحت ويدوس «ضيفه».\n"
+                        "4. خلاص! ابعت **فرص** أو اسم أي سهم، أو دوس ☰ تحت تشوف كل الأوامر.")
+            st.caption("البوت بيرد على المتسجلين بس (إنت وصاحبك) — محدش تاني يقدر يشوف صفقاتكم.")
+        token = st.text_input("توكن البوت", value=s["tg_token"], type="password")
+        chats = st.text_input("الـ chat IDs (افصل بينهم بفاصلة)", value=s["tg_chats"])
+        c1, c2 = st.columns(2)
+        if c1.button("🔍 هات الـ chat IDs", width="stretch", disabled=not token):
+            try:
+                found = notify.discover_chats(token)
+                if found:
+                    chats = ",".join(sorted({*[c for c in chats.split(",") if c.strip()], *[c for c, _ in found]}))
+                    st.success("لقيت: " + "، ".join(f"{n or '؟'} ({c})" for c, n in found))
+                else:
+                    st.warning("محدش بعت رسالة للبوت لسه — ابعتوا له أي رسالة وجرّب تاني.")
+            except Exception as e:
+                st.error(f"التوكن غلط أو مفيش نت ({e.__class__.__name__}).")
+        if (token, chats) != (s["tg_token"], s["tg_chats"]):
+            s = engine.save_settings(tg_token=token.strip(), tg_chats=chats.strip())
+        if c2.button("✉️ ابعت رسالة تجربة", width="stretch", disabled=not notify.configured(s)):
+            n = notify.send(s, "✅ رادار الأسهم: التنبيهات شغالة. هتوصلك الفرص الساعة 2:00 + الهدف/الوقف + الأخبار المهمة.")
+            (st.success if n else st.error)(f"وصلت لـ {n} شخص" if n else "موصلتش — راجع التوكن والـ chat IDs")
+        t1, t2 = st.columns(2)
+        flags = {"alert_picks": t1.toggle("🎯 فرص الساعة 2:00", s["alert_picks"]),
+                 "alert_trades": t2.toggle("💼 الهدف/الوقف لصفقاتي", s["alert_trades"]),
+                 "alert_news": t1.toggle("📰 أخبار مهمة", s["alert_news"]),
+                 "alert_health": t2.toggle("🩺 الأسعار واقفة / الموديل بيضعف", s["alert_health"])}
+        if any(flags[k] != s[k] for k in flags):
+            engine.save_settings(**flags)
+        if notify.configured(s):
+            alive = notify.bot_alive()
+            html(f'<div class="small">💬 البوت التفاعلي (تكلّمه من الموبايل): '
+                 f'<b>{"شغال ✅" if alive else "واقف — العامل هيشغّله في أول لفة"}</b></div>')
+            known = set(notify._chats(s))
+            for c, n in [(c, n) for c, n in notify.pending() if c not in known]:
+                w1, w2 = st.columns([3, 1])
+                w1.warning(f"🙋 **{n or 'حد'}** ({c}) دوس Start في البوت ومستني تضيفه")
+                if w2.button("ضيفه", key=f"addchat_{c}", width="stretch"):
+                    engine.save_settings(tg_chats=",".join([*known, c]))
+                    notify.send_to(s["tg_token"], c, "✅ اتضفت! ابعت <b>فرص</b> أو اسم أي سهم، أو <b>مساعدة</b> تشوف الأوامر.")
+                    st.rerun()
+        st.caption("التنبيهات والبوت بيشغّلهم «العامل اللي في الخلفية» (تحت) — لازم يكون شغال.")
+
+
+def _task_installed() -> bool:
+    import subprocess
+    r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME], capture_output=True)
+    return r.returncode == 0
+
+
+def worker_box():
+    import subprocess
+    import sys
+    from pathlib import Path
+    with st.container(border=True):
+        st.markdown("**🤖 العامل اللي في الخلفية**")
+        st.caption("بيشتغل كل ربع ساعة لوحده من «جدولة المهام» في ويندوز — حتى لو الصفحة مقفولة: يحدّث الأسعار والأخبار، "
+                   "يسجّل الترشيحات، يبعت التنبيهات، ويدرّب الموديل كل شهر. الكمبيوتر لازم يكون شغال (مش نايم).")
+        installed = _task_installed()
+        logf = config.DATA_DIR / "worker.log"
+        last = ""
+        if logf.exists():
+            lines = logf.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            last = lines[-1] if lines else ""
+        html(f'<div class="small">الحالة: <b>{"🟢 شغال" if installed else "⚪ مش متفعّل"}</b>'
+             f'{"<br>آخر حاجة عملها: " + escape(last) if last else ""}</div>')
+        c1, c2 = st.columns(2)
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        pyw = pyw if pyw.exists() else Path(sys.executable)
+        if not installed and c1.button("▶️ فعّله", width="stretch", type="primary"):
+            cmd = f'"{pyw}" "{config.ROOT / "worker.py"}"'
+            r = subprocess.run(["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", "15", "/TN", TASK_NAME, "/TR", cmd],
+                               capture_output=True, text=True)
+            (st.success if r.returncode == 0 else st.error)("اتفعّل ✅" if r.returncode == 0 else f"مقدرش: {r.stderr or r.stdout}")
+            st.rerun()
+        if installed and c1.button("⏹️ وقّفه", width="stretch"):
+            subprocess.run(["schtasks", "/Delete", "/F", "/TN", TASK_NAME], capture_output=True)
+            st.rerun()
+        if c2.button("⚡ شغّله دلوقتي مرة", width="stretch"):
+            with st.spinner("شغال (دقيقة تقريبًا)..."):
+                subprocess.run([sys.executable, str(config.ROOT / "worker.py")], cwd=config.ROOT, capture_output=True)
+            st.rerun()
+
+
 def page_settings():
     html('<div class="hello">⚙️ الإعدادات</div>')
     a, b = st.columns(2, gap="medium")
     with a:
         with st.container(border=True):
             st.markdown("**💰 فلوسك**")
-            ss.cap = st.number_input("رأس المال اللي هتستثمره (جنيه)", 1_000, 100_000_000, int(ss.cap), 5_000)
-            ss.maxpos = st.number_input("أقصى عدد أسهم في نفس الوقت", 1, 10, int(ss.maxpos), 1,
-                                        help="الاختبار اتعمل على 5 — كل سهم = رأس المال ÷ العدد ده")
+            ss.cap = st.number_input("رأس المال اللي هتستثمره (جنيه)", 500, 100_000_000, int(ss.cap), 500)
+            cur_s = engine.settings()
+            small = st.toggle("🐣 وضع المبلغ الصغير (سهم واحد بالمبلغ كله)", bool(cur_s["small_mode"]),
+                              help="للمبالغ الصغيرة (تحت 20 ألف تقريبًا): التقسيم على 3 أسهم بيضاعف الرسوم الثابتة. "
+                                   "في المحاكاة على 2024–2026 بـ 5,000 ج، سهم واحد كان أحسن من 2 أو 3.")
+            style = cur_s["style"]
+            if small:
+                style = st.radio("الأسلوب", list(engine.STYLES), index=list(engine.STYLES).index(cur_s["style"]),
+                                 format_func=engine.STYLES.get)
+                html('<div class="small">في المحاكاة (2024–2026، 5,000 ج، بعد رسوم ثاندر الحقيقية):<br>'
+                     '⚡ <b>نشيط</b>: ≈ 220 صفقة · كسبان ~48% · أسوأ هبوط للمحفظة <b>−29%</b><br>'
+                     '🛡️ <b>حذر</b>: ≈ 60 صفقة بس (حوالي 2 في الشهر) · كسبان ~53% · أسوأ هبوط <b>−11%</b><br>'
+                     'الأرقام دي على الماضي — الحقيقي غالبًا أقل بكتير. ابدأ بمبلغ تقدر تستغنى عنه.</div>')
+            if (small, style) != (bool(cur_s["small_mode"]), cur_s["style"]):
+                engine.save_settings(small_mode=bool(small), style=style)
+                st.rerun()
+            ss.maxpos = st.number_input("عدد الأسهم اللي هتقسم عليها", 1, 10, int(ss.maxpos), 1,
+                                        help="المقترح 3: أول 3 فرص كل يوم بمبالغ متساوية — كل سهم = رأس المال ÷ العدد ده")
             ss.risk = st.number_input("أقصى خسارة تقبلها في الصفقة الواحدة (% من رأس المال)", 0.25, 5.0,
                                       float(ss.risk), 0.25, format="%.2f",
                                       help="قاعدة إدارة المخاطر: حجم الصفقة = أقصى خسارة ÷ مسافة الوقف. "
                                            f"الوقف على بعد {C['stop_pct']:g}%.")
             st_amt = stake_amount()
             html(f'<div class="small">كل سهم هيتحطله حوالي <b>{st_amt:,.0f} ج</b> — لو الوقف اتضرب تخسر حوالي '
-                 f'<b>{st_amt * C["stop_pct"] / 100:,.0f} ج</b> ({st_amt * C["stop_pct"] / ss.cap:.2f}% من رأس المال).</div>')
+                 f'<b>{st_amt * C["stop_pct"] / 100:,.0f} ج</b> ({st_amt * C["stop_pct"] / ss.cap:.2f}% من رأس المال).'
+                 f'{" (نص المبلغ العادي لأن السوق ضعيف النهارده)" if engine.market_regime(ss.get("snap_raw"))["weak"] else ""}</div>')
+        with st.container(border=True):
+            st.markdown("**🧾 رسوم ثاندر (بتتحسب لوحدها حسب مبلغ صفقتك)**")
+            cur_s = engine.settings()
+            trader = st.toggle("مشترك في Thndr Trader (245 ج/شهر — العمولة بترجع على أول 50 أمر)", bool(cur_s["thndr_trader"]))
+            if trader != bool(cur_s["thndr_trader"]):
+                engine.save_settings(thndr_trader=bool(trader))
+            rows = "".join(f"<tr><td>{v:,} ج</td><td>{engine.round_trip_cost_pct(v, trader):.2f}%</td>"
+                           f"<td>{engine.round_trip_cost_pct(v, trader) * v / 100:,.1f} ج</td></tr>"
+                           for v in (1_000, 2_000, 5_000, 10_000, int(stake_amount())))
+            html('<table class="tbl"><tr><th>مبلغ الصفقة</th><th>الرسوم (شراء+بيع)</th><th>بالجنيه</th></tr>'
+                 f'{rows}</table><div class="small">على كل أمر: عمولة ثاندر 2 ج + 0.1% · البورصة 0.01% · المقاصة 0.01% · '
+                 'حماية المستثمر 0.005% · الدمغة 0.05% · الرقابة المالية 0.005% (أقل حاجة 1 ج). '
+                 'الصفقات الصغيرة نسبة رسومها أعلى بسبب الجنيهات الثابتة — البرنامج بيطرحها من الربح المتوقع لكل سهم.</div>')
+        cur = engine.settings()
+        if (cur["cap"], cur["maxpos"], cur["risk"], cur["auto"]) != (ss.cap, ss.maxpos, ss.risk, ss.auto):
+            engine.save_settings(cap=int(ss.cap), maxpos=int(ss.maxpos), risk=float(ss.risk), auto=bool(ss.auto))
         with st.container(border=True):
             st.markdown("**🔄 تحديث الأسعار**")
             ss.auto = st.toggle("تحديث تلقائي كل ربع ساعة وقت البورصة", value=bool(ss.auto),
@@ -934,12 +1315,11 @@ def page_settings():
             if st.button("حدّث الأسعار دلوقتي (حوالي دقيقة ونص)", width="stretch"):
                 load_state(refresh=True)
                 st.rerun()
-            if st.button("📰 حدّث الأخبار (آخر أسبوع — كام دقيقة)", width="stretch"):
-                bar = st.progress(0.0, text="بيجيب الأخبار...")
-                news.update_many(data.universe(), workers=1,
-                                 progress=lambda p, s, n: bar.progress(p, text=f"أخبار {s} ..."))
-                bar.empty()
-                st.success("الأخبار اتحدّثت ✅")
+            if st.button("📰 هات الأخبار الجديدة دلوقتي (ثواني)", width="stretch",
+                         help="الأخبار بتتجاب لوحدها كل 3 دقايق وقت السوق — الزرار ده لو مستعجل."):
+                with st.spinner("بيجيب من المصادر الموثوقة..."):
+                    k = news.poll_live()
+                st.success(f"اتجاب {k} خبر جديد ✅")
     with b:
         with st.container(border=True):
             st.markdown("**📱 أسهم ثاندر**")
@@ -954,17 +1334,28 @@ def page_settings():
                 ss.pop("snap", None)
                 st.rerun()
             html(f'<div class="small">بيتابع دلوقتي <b>{len(allsyms) - len(hidden)}</b> سهم.</div>')
+        telegram_box()
+        worker_box()
         with st.expander("🧠 تحديث كامل + إعادة تدريب الموديل"):
-            st.caption("بينزّل كل البيانات من الأول ويدرّب الموديلين من جديد (حوالي 10 دقايق). اعمله كل أسبوعين.")
-            if st.button("ابدأ", width="stretch"):
-                import train
-                with st.status("شغال...", expanded=True) as s:
-                    clean, m15, idx_d, idx_15, ctx = train.load_everything(update=True, log=st.write)
-                    train.train_swing(clean, idx_d, ctx, log=st.write)
-                    train.train_intraday(clean, m15, idx_15, idx_d, log=st.write)
-                    s.update(label="خلص ✅", state="complete")
-                ss.pop("clean", None)
+            st.caption(f"بينزّل كل البيانات ويدرّب الموديلات من جديد (حوالي نص ساعة). آخر تدريب: {swing_rep.get('trained_at', '—')}. "
+                       "لو العامل اللي في الخلفية شغال، هو بيعمل ده لوحده كل شهر (يوم جمعة).")
+            # التدريب بيشتغل في عملية منفصلة: لو قفلت الصفحة أو دوست على أي حاجة، ميتقطعش
+            tlog = config.DATA_DIR / "train.log"
+            running = TRAIN_PROC.get("p") is not None and TRAIN_PROC["p"].poll() is None
+            if running:
+                st.info("⏳ التدريب شغال في الخلفية — تقدر تستخدم البرنامج عادي. لما يخلص اقفل البرنامج وافتحه تاني.")
+            elif st.button("ابدأ", width="stretch"):
+                import subprocess
+                import sys
+                py = sys.executable
+                cmd = (f'"{py}" train.py > "{tlog}" 2>&1 && "{py}" train_forecast.py >> "{tlog}" 2>&1')
+                TRAIN_PROC["p"] = subprocess.Popen(cmd, cwd=config.ROOT, shell=True,
+                                                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                 st.rerun()
+            if tlog.exists():
+                tail = tlog.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-6:]
+                st.caption("آخر سطور التدريب:")
+                st.code("\n".join(tail) or "…", language=None)
     tguide = config.ROOT / "دليل_ثاندر.md"
     if tguide.exists():
         with st.expander("📱 دليل ثاندر — القواعد اللي النظام شغال بيها"):

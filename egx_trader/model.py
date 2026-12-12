@@ -340,9 +340,13 @@ def train(kind: str, ds: pd.DataFrame, feats: list[str], meta: dict, n_folds: in
     bundle = {"clf": clf, "cal": platt, "features": feats, **meta, "tiers": rep["calibration"],
               "rank_tiers": rep.get("rank_tiers", [])}
     mp, rp = _paths(kind)
-    with open(mp, "wb") as fh:
-        pickle.dump(bundle, fh)
-    rp.write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
+    # كتابة آمنة: الملف القديم ميتمسحش غير لما الجديد يتكتب كامل (لو حاجة قطعت التدريب، الموديل القديم يفضل سليم)
+    tmp = mp.with_suffix(".tmp")
+    tmp.write_bytes(pickle.dumps(bundle))
+    tmp.replace(mp)
+    tmp = rp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(rp)
     return bundle, rep
 
 

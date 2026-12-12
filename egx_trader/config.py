@@ -8,6 +8,38 @@ MODEL_DIR = ROOT / "models"
 DATA_DIR.mkdir(exist_ok=True)
 MODEL_DIR.mkdir(exist_ok=True)
 
+BACKUP_DIR = ROOT / "backups"
+
+
+def write_json_safe(path: Path, obj) -> None:
+    """كتابة آمنة لملفاتك المهمة: النسخة السليمة الحالية تتحفظ .bak، والجديد يتكتب في ملف مؤقت وبعدين يحل محله."""
+    import json
+    import shutil
+    if path.exists():
+        try:
+            json.loads(path.read_text(encoding="utf-8"))
+            shutil.copy2(path, path.with_suffix(".bak.json"))
+        except (OSError, ValueError):
+            pass                                  # الحالي بايظ — منحفظهوش فوق النسخة السليمة
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def read_json_safe(path: Path, default):
+    """لو الملف بايظ: نرجع لآخر نسخة سليمة (.bak) — بدل ما نعتبره فاضي ونمسح كل حاجة في أول حفظ."""
+    import json
+    for p in (path, path.with_suffix(".bak.json")):
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+    if path.exists():
+        raise RuntimeError(f"{path.name} بايظ ومفيش نسخة سليمة — رجّعه من فولدر backups")
+    return default
+
+
 TZ = ZoneInfo("Africa/Cairo")
 EXCHANGE = "EGX"
 INDEX_SYMBOL = "EGX30"
@@ -46,6 +78,11 @@ NAMES = {
 }
 
 COST_PCT = 0.40       # تكلفة اللفة كاملة % (عمولة 0.1%×2 + رسوم بورصة/مقاصة/هيئة + دمغة) — محافظ
+try:                  # لو اتعدّلت من صفحة الإعدادات (العمولة الحقيقية من كشف حساب ثاندر)
+    import json as _json
+    COST_PCT = float(_json.loads((DATA_DIR / "settings.json").read_text(encoding="utf-8")).get("cost_pct", COST_PCT))
+except (OSError, ValueError, TypeError):
+    pass
 
 # ─── الموديل الأساسي: سوينج قصير (اللي أثبت نفسه في الاختبار) ───
 # القرار بالبيانات لحد 2:00 م ← الشراء 2:00–2:25 (تداول مستمر لحد 2:15 أو مزاد/جلسة سعر الإقفال)
